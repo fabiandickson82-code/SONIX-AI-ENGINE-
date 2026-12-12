@@ -1,3 +1,5 @@
+import json
+
 import httpx
 
 
@@ -10,16 +12,18 @@ class AceStepProvider:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
 
-    def submit_generation(self, payload: dict) -> dict:
+    def _headers(self) -> dict:
         headers = {}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
 
+    def _post(self, path: str, payload: dict):
         try:
             response = httpx.post(
-                f"{self.base_url}/release_task",
+                f"{self.base_url}{path}",
                 json=payload,
-                headers=headers,
+                headers=self._headers(),
                 timeout=30.0,
             )
             response.raise_for_status()
@@ -27,12 +31,30 @@ class AceStepProvider:
         except (httpx.HTTPError, ValueError) as exc:
             raise AceStepProviderError("Could not communicate with ACE-Step.") from exc
 
-        if body.get("code") != 200 or not isinstance(body.get("data"), dict):
-            message = body.get("error") or "ACE-Step returned an invalid response."
-            raise AceStepProviderError(message)
+        if not isinstance(body, dict) or body.get("code") != 200:
+            message = body.get("error") if isinstance(body, dict) else None
+            raise AceStepProviderError(message or "ACE-Step returned an invalid response.")
+        return body.get("data")
 
-        task_id = body["data"].get("task_id")
-        if not task_id:
+    def submit_generation(self, payload: dict) -> dict:
+        data = self._post("/release_task", payload)
+        if not isinstance(data, dict) or not data.get("task_id"):
             raise AceStepProviderError("ACE-Step response did not include a task_id.")
+        return data
 
-        return body["data"]
+    def query_generation(self, task_id: str) -> dict:
+        data = self._post("/query_result", {"task_id_list": [task_id]})
+        if not isinstance(data, list) or not data or not isinstance(data[0], dict):
+            raise AceStepProviderError("ACE-Step returned no result for this task.")
+
+        item = data[0]
+        if item.get("task_id") != task_id:
+            raise AceStepProviderError("ACE-Step returned a mismatched task result.")
+
+        result = item.get("result")
+        if isinstance(result, str) and result:
+            try:
+                item["result"] = json.loads(result)
+            except json.JSONDecodeError as exc:
+                raise AceStepProviderError("ACE-Step returned malformed task result JSON.") from exc
+        return item
