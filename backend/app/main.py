@@ -7,7 +7,7 @@ from app.providers.ace_step import AceStepProvider, AceStepProviderError
 
 app = FastAPI(
     title="SONIX AI Backend",
-    version="0.2.0",
+    version="0.3.0",
     description="Backend API for the SONIX AI music generation platform.",
 )
 
@@ -16,6 +16,19 @@ class GenerationRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=2000)
     lyrics: str | None = Field(default=None, max_length=10000)
     instrumental: bool = False
+
+
+def get_provider() -> AceStepProvider:
+    base_url = os.getenv("ACESTEP_API_URL")
+    if not base_url:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "MUSIC_PROVIDER_NOT_CONFIGURED",
+                "message": "Set ACESTEP_API_URL to connect an ACE-Step server.",
+            },
+        )
+    return AceStepProvider(base_url, os.getenv("ACESTEP_API_KEY"))
 
 
 @app.get("/health")
@@ -32,16 +45,6 @@ def health_check():
 @app.post("/api/v1/generations", status_code=202)
 def create_generation(request: GenerationRequest):
     """Submit a generation task to the configured ACE-Step 1.5 server."""
-    base_url = os.getenv("ACESTEP_API_URL")
-    if not base_url:
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "code": "MUSIC_PROVIDER_NOT_CONFIGURED",
-                "message": "Set ACESTEP_API_URL to connect an ACE-Step server.",
-            },
-        )
-
     payload = {
         "prompt": request.prompt,
         "lyrics": "" if request.instrumental else (request.lyrics or ""),
@@ -50,9 +53,8 @@ def create_generation(request: GenerationRequest):
         "audio_format": "mp3",
     }
 
-    api_key = os.getenv("ACESTEP_API_KEY")
     try:
-        result = AceStepProvider(base_url, api_key).submit_generation(payload)
+        result = get_provider().submit_generation(payload)
     except AceStepProviderError as exc:
         raise HTTPException(
             status_code=502,
@@ -64,4 +66,30 @@ def create_generation(request: GenerationRequest):
         "provider": "ace-step-1.5",
         "task_id": result["task_id"],
         "queue_position": result.get("queue_position"),
+    }
+
+
+@app.get("/api/v1/generations/{task_id}")
+def get_generation(task_id: str):
+    """Return the current state and audio result for a generation task."""
+    try:
+        item = get_provider().query_generation(task_id)
+    except AceStepProviderError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail={"code": "MUSIC_PROVIDER_ERROR", "message": str(exc)},
+        ) from exc
+
+    status_code = item.get("status")
+    status_map = {0: "processing", 1: "succeeded", 2: "failed"}
+    if status_code not in status_map:
+        raise HTTPException(
+            status_code=502,
+            detail={"code": "INVALID_PROVIDER_STATUS", "message": "ACE-Step returned an unknown task status."},
+        )
+
+    return {
+        "task_id": task_id,
+        "status": status_map[status_code],
+        "result": item.get("result") if status_code == 1 else None,
     }
